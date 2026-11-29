@@ -15573,7 +15573,26 @@ class TestFXMemoryProfiler(TestCase):
                 self.assertIn("e = self.relu(d)", frame["fx_original_trace"])
 
 
+@instantiate_parametrized_tests
 class TestCudaGreenContextsPlatformCheck(TestCase):
+    @parametrize(
+        "driver_version,bindings_version", [(13040, "13.5.0"), (13050, "13.4.2")]
+    )
+    def test_supplemental_sms_version(self, driver_version, bindings_version):
+        from torch.cuda import _utils, green_contexts
+
+        source = green_contexts.SMPartition(None, 0)
+        with (
+            patch.object(
+                green_contexts, "_get_driver_version", return_value=driver_version
+            ),
+            patch.object(_utils, "_cuda_bindings_version", bindings_version),
+            self.assertRaisesRegex(
+                RuntimeError, "Supplemental.*driver and cuda.bindings 13.5"
+            ),
+        ):
+            source.split(locality_domain_ids=0, include_supplemental_sms=True)
+
     # Not gated on PLATFORM_SUPPORTS_GREEN_CONTEXT: this checks that evaluating it on
     # a machine without libcuda (the nogpu CI configs) does not raise.
     def test_missing_driver_library(self):
@@ -15827,6 +15846,7 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             {"coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "preferred_coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "backfill": (False, True)},
+            {"coscheduled_sm_count": 2, "include_supplemental_sms": (False, False)},
         ],
     )
     @_skip_sm_splitting_unsupported
@@ -15870,6 +15890,15 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             ({"num_sms": True}, "nonnegative integers"),
             ({"num_sms": "4"}, "nonnegative integers"),
             ({"backfill": 1}, "bool"),
+            ({"include_supplemental_sms": 1}, "bool"),
+            ({"include_supplemental_sms": True}, "requires locality_domain_ids"),
+            (
+                {
+                    "include_supplemental_sms": (False, True),
+                    "locality_domain_ids": (0, None),
+                },
+                "requires locality_domain_ids",
+            ),
             (
                 {"num_sms": 0, "coscheduled_sm_count": (2, 2), "backfill": True},
                 "Split group 0.*Only the last group",
@@ -16055,6 +16084,7 @@ finally:
         self.assertRegex(result.stderr, "Cannot determine locality-domain support")
         self.assertEqual(result.stdout.strip(), "3")
 
+    @parametrize("include_supplemental_sms", [False, True, "mixed"])
     @serialTest()
     @_skip_sm_splitting_unsupported
     @decorateIf(
@@ -16062,11 +16092,26 @@ finally:
         lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
         and not torch.cuda.green_contexts._is_locality_software_supported(),
     )
-    def test_greencontext_locality_split(self, device):
+    def test_greencontext_locality_split(self, device, include_supplemental_sms):
+        from torch.cuda import green_contexts
         from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
         from torch.cuda.green_contexts import GreenContext
 
         count = self._require_locality_domains(device)
+        if include_supplemental_sms == "mixed":
+            include_supplemental_sms = [domain % 2 == 0 for domain in range(count)]
+        supplemental = (
+            [include_supplemental_sms] * count
+            if isinstance(include_supplemental_sms, bool)
+            else include_supplemental_sms
+        )
+        if any(supplemental):
+            try:
+                green_contexts._ensure_cuda_version(
+                    13050, "Supplemental SMs require CUDA 13.5+"
+                )
+            except RuntimeError as error:
+                self.skipTest(str(error))
         device_id = torch.device(device).index
         with self.assertRaisesRegex(
             ValueError, f"contains {count}.*0 through {count - 1}"
@@ -16083,18 +16128,41 @@ finally:
                 device_id,
             )
         )
-        contexts = GreenContext.split(
-            coscheduled_sm_count=2,
-            locality_domain_ids=tuple(range(count)),
-            device_id=device_id,
+        options = (
+            {"include_supplemental_sms": include_supplemental_sms}
+            if any(supplemental)
+            else {}
         )
+        with patch.object(
+            drv, "cuDevSmResourceSplit", wraps=drv.cuDevSmResourceSplit
+        ) as split:
+            contexts = GreenContext.split(
+                coscheduled_sm_count=2,
+                locality_domain_ids=tuple(range(count)),
+                device_id=device_id,
+                **options,
+            )
         self.assertEqual(
             [context.locality_domain_id for context in contexts], list(range(count))
         )
-        self.assertEqual(
-            [context.sm_count for context in contexts], [sms_per_domain] * count
+        params = split.call_args.args[3]
+        self.assertLessEqual(
+            sum(context.sm_count for context in contexts),
+            split.call_args.args[1].sm.smCount,
         )
-        self._check_disjoint_sm_ids(contexts, device)
+        locality_flag = (
+            drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
+        )
+        for param, include in zip(params, supplemental):
+            flags = locality_flag
+            if include:
+                flags |= drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+            self.assertEqual(param.flags, flags)
+        if not any(supplemental):
+            self.assertEqual(
+                [context.sm_count for context in contexts], [sms_per_domain] * count
+            )
+            self._check_disjoint_sm_ids(contexts, device)
 
     @serialTest()
     @_skip_sm_splitting_unsupported

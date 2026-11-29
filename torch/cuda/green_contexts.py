@@ -349,6 +349,7 @@ class SMPartition:
         preferred_coscheduled_sm_count: int | Sequence[int] = 0,
         backfill: bool | Sequence[bool] = False,
         locality_domain_ids: int | None | Sequence[int | None] = None,
+        include_supplemental_sms: bool | Sequence[bool] = False,
     ) -> tuple[tuple[SMPartition, ...], SMPartition | None]:
         r"""Split this resource into disjoint groups and an optional remainder.
 
@@ -374,6 +375,13 @@ class SMPartition:
                 Select SMs from these locality domains during splitting. ``None``
                 leaves locality unconstrained. Requires CUDA driver and bindings
                 13.4+ when any domain is specified. Default: ``None``.
+            include_supplemental_sms (bool or sequence of bool, optional): Allow
+                selection of supplemental SMs attributed to the selected locality
+                domain, beyond its guaranteed SM count. ``True`` entries require
+                a non-``None`` domain ID for the same group and CUDA driver and
+                bindings 13.5+. Positive ``num_sms`` still limits the group size;
+                this option does not balance counts across domains or permit
+                selection outside the domain without ``backfill``. Default: ``False``.
 
         Each option can be a scalar or a sequence. All sequences must have the
         same nonzero length; scalars are broadcast to that length. If every
@@ -411,6 +419,7 @@ class SMPartition:
             "preferred_coscheduled_sm_count": preferred_coscheduled_sm_count,
             "backfill": backfill,
             "locality_domain_ids": locality_domain_ids,
+            "include_supplemental_sms": include_supplemental_sms,
         }
         sequences = {
             name: tuple(value)
@@ -432,6 +441,18 @@ class SMPartition:
         preferred = values["preferred_coscheduled_sm_count"]
         backfills = values["backfill"]
         domains = values["locality_domain_ids"]
+        supplemental = values["include_supplemental_sms"]
+        if any(not isinstance(value, bool) for value in supplemental):
+            raise ValueError("include_supplemental_sms entries must be bool values")
+        if any(
+            include and domain is None for include, domain in zip(supplemental, domains)
+        ):
+            raise ValueError("include_supplemental_sms requires locality_domain_ids")
+        if any(supplemental):
+            _ensure_cuda_version(
+                13050,
+                "Supplemental locality-domain SMs require CUDA driver and cuda.bindings 13.5+",
+            )
         num_domains = None
         for domain in domains:
             if domain is None:
@@ -483,6 +504,11 @@ class SMPartition:
                     _drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
                 )
                 param.localityDomainId = domains[index]
+            if supplemental[index]:
+                param.flags |= (
+                    # pyrefly: ignore [missing-attribute]
+                    _drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+                )
             params.append(param)
         resources, remainder = _check_cuda_bindings(
             # pyrefly: ignore [missing-attribute]
@@ -700,6 +726,7 @@ class GreenContext:
         preferred_coscheduled_sm_count: int | Sequence[int] = 0,
         backfill: bool | Sequence[bool] = False,
         locality_domain_ids: int | None | Sequence[int | None] = None,
+        include_supplemental_sms: bool | Sequence[bool] = False,
         workqueue_scope: str | None = None,
         workqueue_concurrency_limit: int | None = None,
         device_id: int | None = None,
@@ -724,6 +751,7 @@ class GreenContext:
             preferred_coscheduled_sm_count=preferred_coscheduled_sm_count,
             backfill=backfill,
             locality_domain_ids=locality_domain_ids,
+            include_supplemental_sms=include_supplemental_sms,
         )
         return tuple(
             GreenContext(
