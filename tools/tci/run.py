@@ -141,6 +141,8 @@ def run(args: argparse.Namespace) -> None:
     plan = json.loads(Path(args.plan).read_text())
     shard = plan["shards"][args.shard]
     alone, lanes = shard["alone"], shard["lanes"]
+    # Longer shards have longer files: a file's limit grows with them.
+    limit = max(args.timeout, round(1.5 * plan["target"]))
     # The tests an issue disabled, fetched into test/ as run_test.py fetches them.
     get_disabled_tests(str(TEST_DIR))
     # As .ci/pytorch/test.sh sets it on main, where the plan's times are from: with a
@@ -201,7 +203,7 @@ def run(args: argparse.Namespace) -> None:
         key, step, test, alone, lost = scratch.name, "--sc", "", 0, []
         with open(scratch / "printed", "wb") as printed:
             while True:
-                left = args.timeout - (time.monotonic() - began)
+                left = limit - (time.monotonic() - began)
                 # As on main (test/run_test.py): the first test that fails its runs
                 # ends the process. Not once the file has failed: the rest of its
                 # tests then run to the last.
@@ -211,7 +213,7 @@ def run(args: argparse.Namespace) -> None:
                     break
                 last, ended = test, "failed" if code == 1 else f"exit code {code}"
                 if code not in PYTEST:
-                    test, ended = unended(key, code, args.timeout)
+                    test, ended = unended(key, code, limit)
                 elif step != "--rs":
                     test = in_flight(key)
                 # No test in flight, or the same as before: no way on.
@@ -230,7 +232,7 @@ def run(args: argparse.Namespace) -> None:
                 printed.flush()
         how = "passed"
         if code is None:
-            how = f"FAILED, no end after {args.timeout}s"
+            how = f"FAILED, no end after {limit}s"
         elif lost:
             how = f"FAILED, no passing run of {', '.join(lost)}"
         elif code:

@@ -196,3 +196,4 @@ jobs:
     with:
       build: ${{ inputs.build }}
       environment: ${{ toJSON(matrix) }}
+    secrets: inherit

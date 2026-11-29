@@ -160,9 +160,6 @@ jobs:
                 docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
                 collector: linux.rocm.gpu.mi350.dpx.1
                 tester: linux.rocm.gpu.mi350.dpx.1
-                # Minutes a shard's job may take (30 where the entry has none). A job
-                # here pulls the image first, which takes main's jobs 3 to 4 minutes.
-                shard_timeout_minutes: 35
                 # Test files a shard runs at a time (3 where the entry has none). One, as
                 # on main: there a process has the GPU to itself.
                 at_once: 1
@@ -184,7 +181,6 @@ jobs:
                 docker: ghcr.io/pytorch/ci-image:pytorch-linux-noble-rocm-n-py3.11-b49920099bc234f0197919581fdcdff8bcb37863
                 collector: linux.rocm.gpu.mi350.dpx.2
                 tester: linux.rocm.gpu.mi350.dpx.2
-                shard_timeout_minutes: 35
                 markers: multigpu
                 # As above with every GPU.
                 variables: >-
@@ -274,9 +270,6 @@ jobs:
                 # time as there are CPUs.
                 collector: windows.12xlarge
                 tester: windows.4xlarge.nonephemeral
-                # A job here sets Python up and installs the packages below before its
-                # first test, on a disk that is slow at first.
-                shard_timeout_minutes: 45
                 # What main's test jobs there install into the Python they set up.
                 test_packages: -r .ci/docker/requirements-ci.txt
                 # As main's jobs on Windows, whose runner leaves out the same two
@@ -444,3 +437,5 @@ jobs:
     uses: ./.github/workflows/_tci-wheel.yml
     with:
       build: ${{ toJSON(matrix) }}
+    # For the token that HUD asks of a job that reads its queues.
+    secrets: inherit

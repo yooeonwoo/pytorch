@@ -143,7 +143,8 @@ jobs:
       # _rocm-test.yml), from the public mirror of the image. The checkout is the
       # runner's: main's test script makes it the image's user's, who runs the tests.
       # $IN is then a script that runs a command of the tests in the container, in the
-      # environment that the image keeps for ROCm and with what GitHub sets for the job.
+      # environment that the image keeps for ROCm and with what GitHub sets for the job,
+      # and with the tokens for HUD and for GitHub where a step has them.
       - if: fromJSON(inputs.environment).docker
         env:
           IMAGE: ${{ fromJSON(inputs.environment).docker }}
@@ -161,7 +162,7 @@ jobs:
           docker exec tci sudo chown -R jenkins /var/lib/jenkins/workspace
           docker exec tci bash -c '. /etc/rocm_env.sh && unset HIP_PLATFORM && env -0' | tr '\n\0' ' \n' | grep -v '^AWS_' > "$RUNNER_TEMP/tci.env"
           env | grep -E '^(CI|GITHUB_|RUNNER_|SCCACHE_|NAME=|JOB_ID=)' >> "$RUNNER_TEMP/tci.env"
-          printf '#!/bin/bash\nexec docker exec --env-file %s tci env "$@"\n' "$RUNNER_TEMP/tci.env" > "$RUNNER_TEMP/tci-in"
+          printf '#!/bin/bash\nexec docker exec -e HUD_API_TOKEN -e GITHUB_TOKEN --env-file %s tci env "$@"\n' "$RUNNER_TEMP/tci.env" > "$RUNNER_TEMP/tci-in"
           chmod +x "$RUNNER_TEMP/tci-in"
           echo "IN=$RUNNER_TEMP/tci-in" >> "$GITHUB_ENV"
       # The wheel and the packages of the entry. On Windows with uv, itself one of the
@@ -180,18 +181,26 @@ jobs:
           MARKERS: ${{ fromJSON(inputs.environment).markers }}
         run: |
           "${IN:-env}" ${{ fromJSON(inputs.environment).variables }} python -m tools.tci collect --markers "$MARKERS" --output tci-tests.json.gz
-      # Shards of about 20 minutes, from the times of the environment, of as many test
-      # files at a time as the entry says. shard checks the fields that a report of its
-      # tests has too (os, cpu_architecture, accelerator, device_count) against the
-      # machine. A job of the test matrix has the fields of the build and of the entry.
+      # Shards from the times of the environment, of as many test files at a time as the
+      # entry says. They are as long as lets their jobs end 45 minutes after the start of
+      # the run: an environment that is planned late has short shards, the others need
+      # not end before it. No shorter than the queue for the testers' machines allows,
+      # as HUD has it. From 10 to 30 minutes, and 20 where HUD or GitHub does not answer.
+      # shard checks the fields that a report of its tests has too (os, cpu_architecture,
+      # accelerator, device_count) against the machine. A job of the test matrix has the
+      # fields of the build and of the entry.
       - id: plan
         env:
           BUILD: ${{ inputs.build }}
           FIELDS: ${{ inputs.environment }}
+          # HUD tells its queues to a job that has this token, GitHub when the run
+          # started to one that has its own.
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           # Git's bash on Windows rewrites an argument in which it sees a path: not these.
           MSYS_NO_PATHCONV: 1
         run: |
-          "${IN:-env}" python -m tools.tci shard --tests tci-tests.json.gz --times "tools/tci/times/$NAME.json" ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
+          "${IN:-env}" python -m tools.tci shard --tests tci-tests.json.gz --times "tools/tci/times/$NAME.json" --queue "${{ fromJSON(inputs.environment).tester }}" --goal $((45 * 60)) ${{ fromJSON(inputs.environment).at_once && format('--at-once {0}', fromJSON(inputs.environment).at_once) || '' }} --output tci-plan.json --matrix tci-shards shards "$BUILD" "$FIELDS"
           cat tci-shards >> "$GITHUB_OUTPUT"
       - uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
         with:
@@ -219,9 +228,9 @@ jobs:
         # A job for each shard: the entries the plan wrote.
         include: ${{ fromJSON(format('[{0}]', needs.collect.outputs.shards)) }}
     runs-on: ${{ matrix.tester }}
-    # A shard is planned to take 20 minutes: a job that is not done after 30 fails, or
-    # after the minutes of an entry whose jobs take longer to get to the tests.
-    timeout-minutes: ${{ matrix.shard_timeout_minutes || 30 }}
+    # A shard is planned to take 30 minutes at most: a job that is not done after 120
+    # fails.
+    timeout-minutes: 120
     container:
       image: ${{ !matrix.docker && matrix.image || '' }}
     defaults:
