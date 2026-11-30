@@ -34,10 +34,12 @@ from torch._inductor.lowering import (
     inplaceable_foreach_ops as inplaceable_foreach_ops_lowerings,
 )
 from torch._inductor.virtualized import V
+from torch._prims_common import is_contiguous_or_false
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
+    statically_known_true,
 )
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.fx.passes.reinplace import _is_view_op
@@ -706,6 +708,24 @@ def _is_control_deps_ordering_only_use(
     return view in additional_deps and view not in pass_through
 
 
+def _has_disjoint_strides(tensor: torch.Tensor) -> bool:
+    # Each stride must step past the span of all faster dimensions.
+    dims: list[tuple[int, int | torch.SymInt]] = []
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if statically_known_true(size <= 1):
+            continue
+        if not isinstance(stride, int):
+            return False
+        dims.append((stride, size))
+
+    span: int | torch.SymInt = 1
+    for stride, size in sorted(dims, key=operator.itemgetter(0)):
+        if not statically_known_true(stride >= span):
+            return False
+        span += (size - 1) * stride
+    return True
+
+
 def reinplace_inplaceable_ops_core(
     graph: torch.fx.Graph,
     *,
@@ -713,17 +733,10 @@ def reinplace_inplaceable_ops_core(
     rewire_auto_functionalized_outputs: bool = False,
 ) -> None:
     """
-    Reinplaces in-placeable operations.
-    If there are no uses of a view of the mutated arg after the current node,
-    it is possible to inplace the op.
-    This above algorithm could be justified by observing side effects. While
-    we traverse the graph in forwards direction, only latter nodes could view
-    side effects of the current node. If the current node is not used later as
-    well as no view of this node is used later in the graph, then it is safe to
-    inplace as there would be no way to observe the side effects.
-    This condition is slightly different for graph inputs where they can only
-    be inplaced if the above condition is true and there's a copy_ in the
-    epilogue that signals that the caller wants to observe the mutation.
+    Reinplace eligible operations in graph order without changing live inputs
+    or results. Reusing a graph input needs a later copy into its storage.
+    A full overwrite can grant permission to mutate an input view if it hides
+    the earlier write from all readers. Copy removal still needs its own proof.
 
     Unlike JIT Inductor, AOTInductor currently unlifts weights and buffers from
     input args, so instead of checking mutation on placeholder, AOTInductor
@@ -752,8 +765,12 @@ def reinplace_inplaceable_ops_core(
     copy_args_to_copy_nodes = {}
     copy_nodes: dict[torch.fx.Node, OrderedSet[torch.fx.Node]] = defaultdict(OrderedSet)
     mutated_inputs = OrderedSet[Any]()
-    storage_to_nodes = defaultdict(OrderedSet)
-    node_to_storage = {}
+    storage_to_nodes: dict[int | None, OrderedSet[torch.fx.Node]] = defaultdict(
+        OrderedSet
+    )
+    node_to_storage_ids: dict[torch.fx.Node, OrderedSet[int] | None] = {}
+    unknown_storage_nodes = storage_to_nodes[None]
+    empty_storages = OrderedSet[int]()
     canonicalized_storages = OrderedSet[int]()
     node_order: dict[Any, int] = {}
 
@@ -797,11 +814,36 @@ def reinplace_inplaceable_ops_core(
             and node_order[copy_node] > node_order[node]
         )
 
+    def storage_ids_from_metadata(node):
+        if node._erased or "val" not in node.meta:
+            return None
+        storages = FakeTensorUpdater._storage_ids(node.meta["val"])
+        return None if storages is None else OrderedSet(storages)
+
+    def update_storage_index(node, storage_ids):
+        old_ids = node_to_storage_ids.get(node) or empty_storages
+        new_ids = storage_ids or empty_storages
+        for storage in old_ids - new_ids:
+            bucket = storage_to_nodes[storage]
+            bucket.discard(node)
+            if not bucket:
+                del storage_to_nodes[storage]
+        for storage in new_ids - old_ids:
+            storage_to_nodes[storage].add(node)
+        if node._erased:
+            node_to_storage_ids.pop(node, None)
+        else:
+            node_to_storage_ids[node] = storage_ids
+        # Graph outputs have no users, so missing output metadata cannot hide
+        # another alias.
+        if storage_ids is None and not node._erased and node.op != "output":
+            unknown_storage_nodes.add(node)
+        else:
+            unknown_storage_nodes.discard(node)
+
     for i, node in enumerate(reversed(graph.nodes)):
         node_order[node] = len(graph.nodes) - i - 1
-        storage = get_node_storage(node)
-        node_to_storage[node] = storage
-        storage_to_nodes[storage].add(node)
+        update_storage_index(node, storage_ids_from_metadata(node))
         record_copyback(node)
 
     fake_mode = (
@@ -858,8 +900,16 @@ def reinplace_inplaceable_ops_core(
         )
 
     def any_use_of_views_after_node(
-        node, shared_view_nodes, *, copy_node, mutated_arg, include_current=False
+        node,
+        shared_view_nodes,
+        protected_storages,
+        *,
+        copy_node,
+        mutated_arg,
+        include_current=False,
     ):
+        if protected_storages is not None and not protected_storages:
+            return False
         node_loc = node_order[node]
         copy_node_loc = node_order[copy_node] if copy_node is not None else None
 
@@ -869,6 +919,13 @@ def reinplace_inplaceable_ops_core(
             return node.target in META_ONLY_OPS
 
         for view in shared_view_nodes:
+            carried_storages = node_to_storage_ids.get(view)
+            if (
+                protected_storages is not None
+                and carried_storages is not None
+                and protected_storages.isdisjoint(carried_storages)
+            ):
+                continue
             for user in view.users:
                 user_loc = node_order[user]
                 # Skip all users before node
@@ -879,6 +936,17 @@ def reinplace_inplaceable_ops_core(
                 # Ignore uses after the copy_ epilogue node, where the input
                 # has already been mutated anyway
                 if copy_node_loc is not None and copy_node_loc <= user_loc:
+                    continue
+                # A container getitem reads its selected leaves. Other users can
+                # consume the entire container.
+                if (
+                    protected_storages is not None
+                    and user.target is operator.getitem
+                    and user.args[0] is view
+                    and isinstance(view.meta.get("val"), (tuple, list, dict))
+                    and (selected := node_to_storage_ids.get(user)) is not None
+                    and protected_storages.isdisjoint(selected)
+                ):
                     continue
                 # Reinplacing does not change shape metadata
                 if is_meta_only_user(user):
@@ -906,146 +974,311 @@ def reinplace_inplaceable_ops_core(
             subgraph = getattr(fake_tensor_updater.gm, cast(str, subgraph_attr.target))
             return storage in get_mutated_storages(subgraph)
         return any(
-            get_node_storage(written) == storage
+            storage in (node_to_storage_ids.get(written) or ())
             for written in get_mutated_input_nodes(node)
         )
 
+    def get_storage_aliases(roots, protected_storages):
+        aliases = OrderedSet(roots)
+        known_storages = (
+            protected_storages
+            if protected_storages is not None
+            else OrderedSet(
+                storage
+                for root in roots
+                for storage in (node_to_storage_ids.get(root) or ())
+            )
+        )
+        for storage in known_storages:
+            aliases.update(storage_to_nodes.get(storage, ()))
+
+        # Known tensors and containers are already indexed. Follow graph
+        # edges only to account for incomplete metadata.
+        if protected_storages is not None and not unknown_storage_nodes:
+            return aliases
+        pending = list(aliases)
+        while pending:
+            alias = pending.pop()
+            neighbors = list(alias.users)
+            if (
+                alias.target is operator.getitem
+                and isinstance(parent := alias.args[0], torch.fx.Node)
+                and not isinstance(parent.meta.get("val"), torch.Tensor)
+            ):
+                neighbors.append(parent)
+            for neighbor in neighbors:
+                if neighbor in aliases:
+                    continue
+                storages = node_to_storage_ids.get(neighbor)
+                if protected_storages is not None and storages is not None:
+                    continue
+                aliases.add(neighbor)
+                pending.append(neighbor)
+                for storage in storages or ():
+                    related = storage_to_nodes.get(storage, ())
+                    pending.extend(node for node in related if node not in aliases)
+                    aliases.update(related)
+        return aliases
+
+    def result_views_preserve_layout(result, mutated_arg):
+        if same_tensor_meta(result, mutated_arg) and statically_known_true(
+            result.untyped_storage().nbytes()
+            == mutated_arg.meta["val"].untyped_storage().nbytes()
+        ):
+            return True
+        same_strides = same_tensor_meta(result, mutated_arg, skip_storage_offset=True)
+        for alias in get_storage_aliases((), OrderedSet([get_storage(result)])):
+            if any(
+                user.target in (aten.sym_stride.int, aten.sym_storage_offset.default)
+                or (
+                    user.op == "call_function"
+                    and user.target is not operator.getitem
+                    and (
+                        not isinstance(user.target, torch._ops.OpOverload)
+                        or user.target.namespace not in ("aten", "prims")
+                    )
+                    and not _is_control_deps_ordering_only_use(user, alias)
+                )
+                for user in alias.users
+            ):
+                return False
+            if not _is_view_op(alias.target):
+                continue
+            # These views select, reorder, or add/remove existing logical
+            # dimensions, so they still address the same elements on a new layout.
+            if alias.target in (
+                aten.alias.default,
+                aten.detach.default,
+                aten.slice.Tensor,
+                aten.select.int,
+                aten.diagonal.default,
+                aten.permute.default,
+                aten.transpose.int,
+                aten.t.default,
+                aten.unsqueeze.default,
+                aten.squeeze.default,
+                aten.squeeze.dim,
+                aten.squeeze.dims,
+            ):
+                continue
+            # Shape-changing views can fail or become copies on different
+            # strides. Keep the original stride layout for these operations.
+            if same_strides and alias.target in (
+                aten.view.default,
+                aten._unsafe_view.default,
+                aten.reshape.default,
+            ):
+                continue
+            return False
+        return True
+
     def can_inplace(node, mutated_arg):
-        # ls should be a list of tensors that all shares the same storage.
-        def _overlap(ls) -> bool:
+        def may_overlap(tensors) -> bool:
             try:
-                return len(compute_overlapping_tensors(ls)) != 0
+                return bool(compute_overlapping_tensors(tensors))
             except GuardOnDataDependentSymNode:
-                # If we fail with data dependent error we assume they all overlap.
                 return True
 
-        if isinstance(mutated_arg, (list, tuple)):
-            # TODO Using _overlap here causes a several issues.
-            unique_storages = OrderedSet(get_node_storage(arg) for arg in mutated_arg)
-            if len(unique_storages) != len(mutated_arg):
-                # At least two Tensors in mutated_arg alias each other, so we can't reinplace it.
-                # We can probably do better (that is, reinplace one of them and clone the other)
-                # but that requires more work and mutable List[Tensor] are not that common.
-                return False
-            return all(can_inplace(node, arg) for arg in mutated_arg)
-
-        if get_node_storage(mutated_arg) is None:
+        is_tensor_list = isinstance(mutated_arg, (list, tuple))
+        mutated_args = mutated_arg if is_tensor_list else [mutated_arg]
+        if is_tensor_list and len(
+            OrderedSet(get_node_storage(arg) for arg in mutated_args)
+        ) != len(mutated_args):
             return False
 
-        if torch._debug_has_internal_overlap(mutated_arg.meta["val"]) == 1:
-            return False
-
-        shared_view_nodes = storage_to_nodes[get_node_storage(mutated_arg)]
-
-        # Only keep tensor that might overlap with mutated_arg.
-        shared_view_nodes = [
-            v
-            for v in shared_view_nodes
-            if _overlap([mutated_arg.meta["val"], v.meta["val"]])
-        ]
-
-        # Canonical references can make previously rejected consumers eligible.
-        mutated_storage = get_node_storage(mutated_arg)
-        if mutated_storage in canonicalized_storages:
-            result_views = OrderedSet([node])
-            for result in pytree.tree_leaves(node.meta.get("val")):
-                if isinstance(result, torch.Tensor) and torch._C._has_storage(result):
-                    result_views.update(storage_to_nodes[get_storage(result)])
-            removable_copyback = copy_node_for_reinplaced_arg(node, mutated_arg)
-            mutations = OrderedSet(
-                user
-                for alias in storage_to_nodes[mutated_storage]
-                for user in alias.users
-                if node_order[user] > node_order[node]
-                and user is not removable_copyback
-            )
-            for mutation in mutations:
-                if writes_storage(
-                    mutation, mutated_storage
-                ) and any_use_of_views_after_node(
-                    mutation,
-                    result_views,
-                    copy_node=None,
-                    mutated_arg=node,
-                    include_current=True,
-                ):
-                    return False
-
-        result_storage = get_node_storage(node)
-        if result_storage is not None:
-            removable_copyback = copy_node_for_reinplaced_arg(node, mutated_arg)
+        for mutated_arg in mutated_args:
+            result_nodes = []
             mutated_storage = get_node_storage(mutated_arg)
-            possible_mutations = OrderedSet(
-                user
-                for alias in storage_to_nodes[mutated_storage]
-                for user in alias.users
-            )
-            for mutation in possible_mutations:
-                if not writes_storage(mutation, mutated_storage):
-                    continue
-                if node_order[mutation] <= node_order[node]:
-                    continue
-                # Successful reinplacement removes this copyback, so it cannot
-                # overwrite a live functional result. Other later writes still matter.
-                if mutation is removable_copyback:
-                    continue
-                if any_use_of_views_after_node(
-                    mutation,
-                    storage_to_nodes[result_storage],
-                    copy_node=None,
-                    mutated_arg=node,
-                    include_current=True,
+            if mutated_storage is None:
+                return False
+
+            tensor = mutated_arg.meta["val"]
+            overlap = torch._debug_has_internal_overlap(tensor)
+            if overlap == 1 or (overlap != 0 and not _has_disjoint_strides(tensor)):
+                return False
+
+            input_storages = OrderedSet([mutated_storage])
+            shared_view_nodes = [
+                view
+                for view in get_storage_aliases([mutated_arg], input_storages)
+                if node_to_storage_ids.get(view) is None
+                or any(
+                    may_overlap([tensor, value])
+                    for value in pytree.tree_leaves(view.meta.get("val"))
+                    if isinstance(value, torch.Tensor)
+                    and get_storage(value) == mutated_storage
+                )
+            ]
+
+            copy_node = None
+            mutated_arg_base = mutated_arg
+            if any(
+                view.op in ("placeholder", "get_attr") for view in shared_view_nodes
+            ):
+                # Without a later copy into the input, the caller could observe an
+                # extra mutation even if the graph has no remaining reads of it.
+                mutated_arg_base = _get_view_base(mutated_arg)
+                # Use the next input overwrite for permission and liveness checks.
+                copy_node = min(
+                    get_input_copybacks_after_candidate(node, mutated_arg_base),
+                    key=node_order.__getitem__,
+                    default=None,
+                )
+                if copy_node is None:
+                    return False
+
+            removable_copyback = copy_node_for_reinplaced_arg(node, mutated_arg)
+            overwrite_source_storage = None
+            # Direct input mutations and recognized copybacks keep their permission.
+            if (
+                copy_node is not None
+                and mutated_arg.op not in ("placeholder", "get_attr")
+                and copy_node is not removable_copyback
+            ):
+                # An unrelated copy can hide the view mutation only if it overwrites
+                # all input storage, including any bytes outside the input's shape.
+                base_val = mutated_arg_base.meta["val"]
+                if not (
+                    is_contiguous_or_false(base_val)
+                    and statically_known_true(base_val.storage_offset() == 0)
+                    and statically_known_true(
+                        base_val.numel() * base_val.element_size()
+                        == base_val.untyped_storage().nbytes()
+                    )
                 ):
                     return False
 
-        if mutated_arg.op in ("placeholder", "get_attr"):
-            # Use the next input overwrite for permission and liveness checks.
-            copy_node = min(
-                get_input_copybacks_after_candidate(node, mutated_arg),
-                key=node_order.__getitem__,
-                default=None,
-            )
-            if copy_node is None:
-                # There is no copy_ back to the candidate mutated_arg (which is a graph input).
-                # Therefore the semantics of the program are that it does not mutate
-                # mutated_arg, so we cannot re-inplace it.
-                return False
-            if any_use_of_views_after_node(
-                node, shared_view_nodes, copy_node=copy_node, mutated_arg=mutated_arg
-            ):
-                return False
-
-            return True
-        elif any(view.op in ("placeholder", "get_attr") for view in shared_view_nodes):
-            # If mutated_arg is a view of a graph input, we can only reinplace
-            # when a later copy_ writes this op's result back to that input.
-            copy_node = copy_node_for_reinplaced_arg(node, mutated_arg)
-            if copy_node is None:
-                return False
-
-            mutated_arg_base = copy_node.args[0]
-            copy_src = copy_node.args[1]
-            if not (
-                isinstance(mutated_arg_base, torch.fx.Node)
-                and isinstance(copy_src, torch.fx.Node)
-                and _is_layout_preserving_view_copy_back(
-                    mutated_arg_base, copy_src, mutated_arg, node
-                )
-            ):
-                return False
+                overwrite_source_storage = get_node_storage(copy_node.args[1])
+                # A self-copy or aliased source would preserve the early mutation
+                # instead of restoring the input's required final values.
+                if (
+                    overwrite_source_storage is None
+                    or overwrite_source_storage == mutated_storage
+                ):
+                    return False
 
             if any_use_of_views_after_node(
                 node,
                 shared_view_nodes,
+                input_storages,
                 copy_node=copy_node,
                 mutated_arg=mutated_arg_base,
             ):
                 return False
-            return True
-        else:
-            return not any_use_of_views_after_node(
-                node, shared_view_nodes, copy_node=None, mutated_arg=mutated_arg
+
+            if overwrite_source_storage is not None:
+                # Expanded permission for mutable lists requires a result for each input.
+                if not is_tensor_list:
+                    if not isinstance(node.meta.get("val"), torch.Tensor) and any(
+                        user.target is not operator.getitem for user in node.users
+                    ):
+                        return False
+                    result_nodes = (
+                        [node]
+                        if isinstance(node.meta.get("val"), torch.Tensor)
+                        else [
+                            user
+                            for user in node.users
+                            if isinstance(user.meta.get("val"), torch.Tensor)
+                        ]
+                    )
+                # Untracked outputs could remain live after the overwrite and would
+                # observe different values once reinplacement aliases them to the input.
+                output_storages = node_to_storage_ids[node]
+                tracked_storages = OrderedSet(
+                    storage
+                    for result in result_nodes
+                    for storage in (node_to_storage_ids[result] or ())
+                )
+                if output_storages is None or not output_storages.issubset(
+                    tracked_storages
+                ):
+                    return False
+
+            layout_roots = result_nodes or [node]
+            if any(
+                not result_views_preserve_layout(result, mutated_arg)
+                for root in layout_roots
+                for result in pytree.tree_leaves(root.meta.get("val"))
+                if isinstance(result, torch.Tensor) and torch._C._has_storage(result)
+            ):
+                return False
+
+            result_roots = OrderedSet()
+            if (
+                mutated_storage in canonicalized_storages
+                or get_node_storage(node) is not None
+            ):
+                result_roots.add(node)
+            result_roots.update(result_nodes)
+            result_storages = (
+                None
+                if any(node_to_storage_ids[result] is None for result in result_roots)
+                else OrderedSet(
+                    storage
+                    for result in result_roots
+                    for storage in (node_to_storage_ids[result] or ())
+                )
             )
+            result_views = get_storage_aliases(result_roots, result_storages)
+            preserved_copyback_storage = None
+            for result in result_roots:
+                if (
+                    copy_node is not None
+                    and overwrite_source_storage is not None
+                    and get_node_storage(result) == overwrite_source_storage
+                ):
+                    # The copy reads this result, so the replacement must keep its layout.
+                    if not _is_layout_preserving_view_copy_back(
+                        mutated_arg_base, copy_node.args[1], mutated_arg, result
+                    ):
+                        return False
+                    preserved_copyback_storage = overwrite_source_storage
+
+            if result_views:
+                mutations = OrderedSet(
+                    user
+                    for alias in storage_to_nodes[mutated_storage]
+                    for user in alias.users
+                    if node_order[user] > node_order[node]
+                    and user is not removable_copyback
+                )
+                for mutation in mutations:
+                    if (
+                        copy_node is not None
+                        and mutation is copy_node
+                        and node.target is torch.ops.higher_order.auto_functionalized_v2
+                        and (source := copy_node.args[1]).target is operator.getitem
+                        and source.args[0] is node
+                        and get_mutated_output_indices(
+                            node, node.kwargs["_all_bases"]
+                        ).get(mutated_arg)
+                        == source.args[1]
+                        and _is_layout_preserving_view_copy_back(
+                            copy_node.args[0], source, mutated_arg, source
+                        )
+                    ):
+                        continue
+                    protected = result_storages
+                    if (
+                        mutation is copy_node
+                        and preserved_copyback_storage is not None
+                        and protected is not None
+                    ):
+                        protected = protected - OrderedSet([preserved_copyback_storage])
+                    if writes_storage(
+                        mutation, mutated_storage
+                    ) and any_use_of_views_after_node(
+                        mutation,
+                        result_views,
+                        protected,
+                        copy_node=None,
+                        mutated_arg=node,
+                        include_current=True,
+                    ):
+                        return False
+
+        return True
 
     def copy_node_for_reinplaced_arg(node, mutated_arg):
         copy_node = copy_args_to_copy_nodes.get((mutated_arg, node))
@@ -1301,6 +1534,10 @@ def reinplace_inplaceable_ops_core(
             while replacement in replacements:
                 replacement = replacements[replacement]
             rewired, ordering_only = redirect_uses(replaced, replacement, node)
+            if replaced.target is not aten.copy_.default and rewired - ordering_only:
+                storage = get_node_storage(replacement)
+                if storage is not None:
+                    canonicalized_storages.add(storage)
             for user in rewired:
                 if not (
                     user in ordering_only
@@ -1384,27 +1621,22 @@ def reinplace_inplaceable_ops_core(
         for updated in tuple(changed_nodes):
             if not updated._erased:
                 changed_nodes.update(updated.all_input_nodes)
-        old_storages = OrderedSet[int]()
-        for updated in tuple(changed_nodes):
-            old_storage = node_to_storage.get(updated)
-            if old_storage is not None and (
-                updated._erased or old_storage != get_node_storage(updated)
+        storage_updates = {
+            updated: storage_ids_from_metadata(updated) for updated in changed_nodes
+        }
+        # Recheck old aliases before changing bucket membership. A FakeTensor
+        # update can change the storage of a value shared by several nodes.
+        old_aliases = OrderedSet()
+        for updated, new_ids in storage_updates.items():
+            for storage in (node_to_storage_ids.get(updated) or empty_storages) - (
+                new_ids or empty_storages
             ):
-                old_storages.add(old_storage)
-        for old_storage in old_storages:
-            changed_nodes.update(storage_to_nodes[old_storage])
-        for updated in changed_nodes:
-            if updated in node_to_storage:
-                old_storage = node_to_storage[updated]
-                if updated._erased or old_storage != get_node_storage(updated):
-                    storage_to_nodes[old_storage].discard(updated)
-                    if not storage_to_nodes[old_storage]:
-                        del storage_to_nodes[old_storage]
-                    del node_to_storage[updated]
-            if not updated._erased and updated not in node_to_storage:
-                storage = get_node_storage(updated)
-                node_to_storage[updated] = storage
-                storage_to_nodes[storage].add(updated)
+                old_aliases.update(storage_to_nodes[storage])
+        for alias in old_aliases:
+            if alias not in storage_updates:
+                storage_updates[alias] = storage_ids_from_metadata(alias)
+        for updated, storage_ids in storage_updates.items():
+            update_storage_index(updated, storage_ids)
 
     for node in graph.nodes:
         changed_nodes = OrderedSet[torch.fx.Node]()
