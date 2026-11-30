@@ -369,8 +369,11 @@ class GenericAttrSource(ChainedSource):
             )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", "object")
+        codegen.load_method("__getattribute__")
         codegen(self.base)
-        codegen.extend_output(codegen.create_load_attrs(self.member))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.call_method(2)
 
     @functools.cached_property
     def _name_template(self) -> str:
@@ -1544,6 +1547,13 @@ def is_from_closure_source(source: Source) -> bool:
     if isinstance(source, ChainedSource):
         return is_from_closure_source(source.base)
     return False
+
+
+def get_item_source_base(source: Source) -> Source:
+    """Find the owner retaining a chain of dictionary and sequence items."""
+    while isinstance(source, (DictGetItemSource, GetItemSource)):
+        source = source.base
+    return source
 
 
 @functools.lru_cache

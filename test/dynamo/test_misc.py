@@ -5459,18 +5459,51 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
     def test_deepcopy_ordered_dict(self):
         def minimal(x):
-            copy.deepcopy(collections.OrderedDict(a=1))
-            return x + 1
+            od = collections.OrderedDict(a=1)
+            copy.deepcopy(od)
+            od.__dict__["tag"] = x + 1
+            return od.tag
 
         x = torch.randn(4)
         self.assertEqual(
             torch.compile(minimal, fullgraph=True, backend="eager")(x), minimal(x)
         )
 
+    @parametrize("mode", ["ordinary", "nested", "export"])
+    def test_deepcopy_ordered_dict_memo(self, mode):
+        class Obj:
+            def __deepcopy__(self, memo):
+                memo[self.key_id if mode == "export" else id(self)] = ()
+                return self if mode == "ordinary" else ()
+
+        def region(x, m):
+            copied = copy.deepcopy(m, {id(Obj()): None} if mode == "ordinary" else None)
+            return x + len(copied) + (copied["a"] is m["a"])
+
+        x = torch.tensor(1)
+        m = collections.OrderedDict(a=Obj(), b=[Obj()], c={"k": Obj()}, d=([],), e={1})
+        if mode == "export":
+            if not hasattr(copy, "_deepcopy_atomic"):
+                self.skipTest("requires legacy deepcopy")
+            m["a"].key_id = id(next(reversed(m)))
+            with self.assertRaisesRegex(Unsupported, "memo may already contain"):
+                torch._dynamo.export(region)(x, m)
+            return
+        nested = mode == "nested"
+        run = torch.compiler.nested_compile_region(region) if nested else region
+        fn = torch.compile(lambda x, m: run(x, m), backend="eager", fullgraph=True)
+        self.assertEqual(fn(x, m), 1 + len(m) + (mode == "ordinary"))
+        if nested:
+            report = torch._dynamo.explain(region)(x, m)
+            self.assertEqual(report.graph_break_count, 0)
+            names = [g.create_fn_name() for g in report.out_guards]
+            self.assertNotIn("DEEPCOPY_MEMO_CONTAINS_ID", names)
+
     @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_input_order(self, copier):
         def fn(x, od):
-            return x + (next(iter(copier(od))) == "first key")
+            result = copier(od)
+            return x + (next(reversed(result)) == "first key"), next(iter(result))
 
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -5482,6 +5515,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         original.clear()
         original.update([(equal_key, None), ("b", None)])
         self.assertEqual(compiled(x, original), fn(x, original))
+        self.assertIs(compiled(x, original)[1], equal_key)
         self.assertEqual(counter.frame_count, 1)
         reversed_input = collections.OrderedDict(reversed(list(original.items())))
         self.assertEqual(compiled(x, reversed_input), fn(x, reversed_input))
@@ -5498,6 +5532,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         od = collections.OrderedDict(a=1)
         self.assertEqual(vars(compiled(x, od)[1]), {})
         od.tag = [42]
+        with self.assertRaisesRegex(Unsupported, r"OrderedDict\.__deepcopy__"):
+            torch.compile(hasattr, backend="eager", fullgraph=True)(od, "__deepcopy__")
         copied = compiled(x, od)[1]
         self.assertEqual(vars(copied), vars(od))
         self.assertEqual(copied.tag is od.tag, copier is copy.copy)
