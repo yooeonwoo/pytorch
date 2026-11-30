@@ -427,7 +427,10 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         desc = self.descriptor
         obj, name = self.obj, desc.__name__
         if desc.__objclass__ is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name, args, kwargs)
+            if desc is dict.__init__ and not (args or kwargs):
+                return ConstantVariable.create(None)
+            # A prebound base-dict write still bypasses OrderedDict's linked storage.
+            obj.check_base_dict_mutation(tx, name, args, kwargs, bound=True)
             if self.descriptor is dict.__setitem__ and isinstance(
                 obj, variables.OrderedDictVariable
             ):
@@ -541,8 +544,6 @@ class MethodDescriptorVariable(DescriptorVariable):
         name, objclass = self.descriptor.__name__, self.descriptor.__objclass__
         _check_descriptor_obj_type(tx, self.descriptor, obj)
         obj = obj.realize()
-        if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         if isinstance(obj, variables.ConstDictVariable):
             result = obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
             if result is not None:
@@ -882,7 +883,9 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             fn = VariableTracker.build(tx, descriptor)
             return fn.call_function(tx, [obj, *args], kwargs)
         if isinstance(obj, variables.ConstDictVariable):
-            result = obj.call_method_descriptor(tx, descriptor, args, kwargs)
+            result = obj.call_method_descriptor(
+                tx, descriptor, args, kwargs, bound=True
+            )
             if result is not None:
                 return result
         if mro_lookup(obj.python_type(), name) is descriptor:
