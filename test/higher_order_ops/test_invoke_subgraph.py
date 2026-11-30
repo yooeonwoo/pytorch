@@ -20,6 +20,7 @@ import torch.utils._pytree as pytree
 from functorch.compile import aot_function, nop
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.functional_export import dynamo_graph_capture_for_export
+from torch._dynamo.precompile_package import precompile_capture
 from torch._dynamo.testing import (
     AotEagerAndRecordGraphs,
     EagerAndRecordGraphs,
@@ -48,6 +49,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
@@ -63,6 +65,7 @@ from torch.testing._internal.triton_utils import (
 
 
 nested_compile_region = torch.compiler.nested_compile_region
+_shape_bucket = {4: 0, 8: 1}.get
 
 if HAS_GPU:
     import triton
@@ -5042,6 +5045,9 @@ class GraphModule(torch.nn.Module):
 
         @nested_compile_region
         def gn(x, batch):
+            if hasattr(batch, "left"):
+                bind = list.count.__get__
+                return x + (bind(batch.left) == bind(batch.right))
             return x.sin() + batch.delta
 
         def fn(x, batch):
@@ -5077,6 +5083,14 @@ class GraphModule(torch.nn.Module):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn2, backend="aot_eager", fullgraph=True)(x, batch, b2)
         self.assertEqual(res, fn2(x, batch, b2))
+        self.assertEqual(count(), 2)
+
+        # Matching tensor metadata does not imply matching bound-method receiver aliases.
+        batch.left, batch.right = [], []
+        batch2.left = batch2.right = []
+        with self._count_speculate_calls() as count:
+            res = torch.compile(fn3, backend="eager", fullgraph=True)(x, batch, batch2)
+        self.assertEqual(res, 2 * x + 1)
         self.assertEqual(count(), 2)
 
     def test_subgraph_reuse_sourceless_object_not_eligible(self):
@@ -5950,6 +5964,7 @@ class TestInlineSingleUseInvokeSubgraph(TestCase):
         self.assertEqual(x.grad, x_clone.grad)
 
 
+@instantiate_parametrized_tests
 @skipIfTorchDynamo("Not a torch._dynamo test")
 class TestInvokeSubgraphReuseHashFn(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -6044,10 +6059,13 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         self.assertEqual(count(), 1)
         self.assertEqual(ref, res)
 
-    def test_reuse_hash_fn_tensor_shape(self):
+    @parametrize("lookup", [False, True])
+    def test_reuse_hash_fn_tensor_shape(self, lookup):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
         def hash_fn(x):
+            if lookup:
+                return _shape_bucket(x.shape[0])
             return x.shape[0]
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
@@ -6068,6 +6086,11 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
 
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
+
+        with precompile_capture(fn, backend="eager") as call:
+            with self._count_speculate_calls() as captured:
+                self.assertEqual(call(x4, x8a, x8b), ref)
+        self.assertEqual(captured(), 2)
 
         # shape[0]=4 and shape[0]=8 → 2 traces, third call reuses shape=8
         self.assertEqual(count(), 2)
